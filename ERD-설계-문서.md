@@ -1,6 +1,6 @@
 # ERD 설계 문서
 
-> 상태: 초안 (v0.3) · 대상: 음식 사진 인식 및 칼로리 표시 프로그램
+> 상태: 초안 (v0.4) · 대상: 음식 사진 인식 및 칼로리 표시 프로그램
 > 관련 문서: [전체 흐름 문서](전체-흐름-문서) · [API 문서](API-문서)
 
 ## 1. 설계 원칙
@@ -9,7 +9,7 @@
 - **칼로리는 "기준 중량 + 섭취량"으로 계산한다.** `NUTRITION_FACTS.basis_g`에 영양값이 어떤 중량 기준인지 저장하므로, 데이터셋이 100g당이든 1인분당이든 같은 구조로 처리된다.
 - **섭취 시점의 값을 스냅샷으로 저장한다.** 영양 DB가 나중에 바뀌어도 과거 기록은 변하지 않는다.
 - **모델 버전을 추적한다.** 어떤 모델이 어떤 결과를 냈는지 `MODEL_VERSIONS`로 남긴다.
-- **규칙은 가능한 한 DB 제약으로 건다.** 상태값, 입력 방식, 활성 모델 1건 제한 등을 `CHECK`·유니크 인덱스로 막아 둔다. 실제 SQL은 코드 저장소 `server/db/migrations/001_init_schema.sql`이며, 이 문서의 6절은 그 파일과 같은 내용이다.
+- **규칙은 가능한 한 DB 제약으로 건다.** 상태값, 입력 방식, 활성 모델 1건 제한 등을 `CHECK`·유니크 인덱스로 막아 둔다. 실제 SQL은 코드 저장소 `server/db/migrations/`의 마이그레이션 파일(001~003)이며, 이 문서의 6절은 그 파일들을 순서대로 옮긴 것이다.
 - **시간 값은 한국 표준시(KST, +09:00) 기준으로 다룬다.** 컬럼은 `TIMESTAMP`(타임존 없음)이고, API는 `+09:00` 오프셋이 붙은 ISO 8601로 주고받는다. 해외 사용자를 받게 되면 `TIMESTAMPTZ`로 바꾼다(7절 참고).
 
 ## 2. ERD
@@ -137,7 +137,7 @@ erDiagram
 | 컬럼 | 타입 | 제약 | 설명 |
 | --- | --- | --- | --- |
 | user_id | BIGINT | PK | 사용자 ID |
-| email | VARCHAR(255) | UNIQUE, NOT NULL | 로그인 이메일 |
+| email | VARCHAR(255) | NOT NULL, 유니크(대소문자 무시) | 로그인 이메일. 입력한 표기 그대로 저장하고 `lower(email)` 유니크 인덱스로 중복을 막는다. 조회는 `lower(email) = lower($1)`로 한다 |
 | nickname | VARCHAR(50) | NOT NULL | 표시 이름 |
 | password_hash | VARCHAR(255) | NOT NULL | 비밀번호 해시 |
 | birth_date | DATE | | 생년월일 |
@@ -295,13 +295,20 @@ erDiagram
 | MEALS | (user_id, eaten_at) | 날짜별 식단 조회 |
 | MEAL_ITEMS | (meal_id) | 끼니별 항목 조회 |
 | RECOGNITION_ITEMS | (result_id, rank_no) | 후보 순위 조회 |
-| FOODS | (name_ko) | 이름 검색 |
-| FOOD_ALIASES | (alias_name) | 동의어 검색 |
+| USERS | (lower(email)) 유니크 | 이메일 중복 방지(대소문자 무시)·로그인 조회 |
+| FOODS | (name_ko) | 이름 검색(정확히 일치) |
+| FOODS | (name_ko) GIN 트라이그램 | 이름 포함 검색(`LIKE '%q%'`) |
+| FOOD_ALIASES | (alias_name) | 동의어 검색(정확히 일치) |
+| FOOD_ALIASES | (alias_name) GIN 트라이그램 | 동의어 포함 검색 |
 | MODEL_VERSIONS | (is_active) 부분 유니크 (`WHERE is_active`) | 현재 모델 조회 + 활성 모델 1건 보장 |
+
+트라이그램 인덱스는 **검색어가 3글자 이상일 때** 쓰인다. 1~2글자 검색어는 순차 스캔이며, 음식이 수만 건 이하면 문제없다. 더 커지면 접두어 검색이나 전문 검색을 검토한다.
 
 ## 6. DDL (PostgreSQL)
 
-코드 저장소의 `server/db/migrations/001_init_schema.sql`과 같은 내용이다. 실제 적용은 그 파일을 쓰고, 스키마를 바꾸면 SQL과 이 문서를 함께 고친다.
+코드 저장소 `server/db/migrations/`의 파일을 번호 순서대로 적용한 결과다. 이미 merge된 마이그레이션은 고치지 않고 번호를 올려 새 파일로 추가한다(전체 흐름 문서 4.7절). 스키마를 바꾸면 SQL과 이 문서를 함께 고친다.
+
+### 001_init_schema.sql
 
 ```sql
 -- food-kcal 초기 스키마 (PostgreSQL)
@@ -439,6 +446,25 @@ CREATE TABLE meal_items (
 CREATE INDEX idx_meal_items_meal ON meal_items (meal_id);
 ```
 
+### 002_users_email_lower.sql
+
+```sql
+-- 이메일을 대소문자 구분 없이 유일하게 한다. 원본 표기는 그대로 저장한다.
+-- 조회할 때는 반드시 lower(email) = lower($1) 로 비교해야 이 인덱스를 탄다.
+ALTER TABLE users DROP CONSTRAINT users_email_key;
+CREATE UNIQUE INDEX uq_users_email_lower ON users (lower(email));
+```
+
+### 003_food_search_trgm.sql
+
+```sql
+-- 이름에 검색어가 "포함된" 음식 검색(LIKE '%q%')용 인덱스. 검색어가 3글자 이상일 때 쓰인다.
+-- shortcut: 1~2글자 검색어는 인덱스를 못 타고 순차 스캔한다. 음식이 수만 건 이하면 충분하고, 더 커지면 접두어 검색이나 전문 검색을 검토한다.
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE INDEX idx_foods_name_ko_trgm ON foods USING gin (name_ko gin_trgm_ops);
+CREATE INDEX idx_food_aliases_name_trgm ON food_aliases USING gin (alias_name gin_trgm_ops);
+```
+
 ERD 그림과 컬럼 표에 없는 **DB 제약**은 다음과 같다.
 
 | 대상 | 제약 |
@@ -450,6 +476,7 @@ ERD 그림과 컬럼 표에 없는 **DB 제약**은 다음과 같다.
 | `meals.meal_type` | `BREAKFAST` / `LUNCH` / `DINNER` / `SNACK` |
 | `meal_items.input_type` | `DEFAULT_SERVING` / `SERVING_RATIO` / `GRAM` / `AI_ESTIMATE` |
 | `meal_items` | `amount_g`와 `serving_ratio` 중 하나는 값이 있어야 함 |
+| `users.email` | 대소문자만 다른 이메일은 중복 불가 (002) |
 
 ## 7. 확인이 필요한 사항
 
@@ -467,3 +494,4 @@ ERD 그림과 컬럼 표에 없는 **DB 제약**은 다음과 같다.
 | v0.1 | 2026-10-14 | 초안 작성 |
 | v0.2 | 2026-10-14 | 검토 반영: 관계선(nullable) 수정, 입력 조합별 계산 가능 여부, `is_user_corrected` 규칙, 시간 규칙, DB 제약, DDL을 실제 SQL과 일치 |
 | v0.3 | 2026-10-14 | 인식 실패(신뢰도 미달) 기준, 영양정보가 없는 음식의 처리(4.3) 추가 |
+| v0.4 | 2026-10-14 | 이메일 대소문자 무시(002), 음식 이름 포함 검색 인덱스(003) 반영. 6절 DDL을 001~003 마이그레이션으로 교체 |

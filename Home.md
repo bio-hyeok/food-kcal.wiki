@@ -22,6 +22,6 @@ feature/* 작업용 (develop에서 생성 → 작업 후 develop으로 merge)
 
 ## 현재 상태
 
-- 문서 버전: v0.3 (초안)
-- 코드 저장소: `main`, `develop` 생성 완료. 폴더 구조와 초기 DB 스키마가 `develop`에 merge됨
+- 문서 버전: v0.4 (초안)
+- 코드 저장소: `main`, `develop` 보호 켜짐(PR로만 변경). `develop`에 폴더 구조, DB 스키마(001~003), DB 마이그레이션 CI가 merge됨
 - 학습 데이터: AI-Hub "음식 이미지 및 영양정보 텍스트" (dataSetSn 74) 사용 예정, 다운로드 전
