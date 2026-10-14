@@ -1,6 +1,6 @@
 # ERD 설계 문서
 
-> 상태: 초안 (v0.2) · 대상: 음식 사진 인식 및 칼로리 표시 프로그램
+> 상태: 초안 (v0.3) · 대상: 음식 사진 인식 및 칼로리 표시 프로그램
 > 관련 문서: [전체 흐름 문서](전체-흐름-문서) · [API 문서](API-문서)
 
 ## 1. 설계 원칙
@@ -179,7 +179,7 @@ erDiagram
 | result_id | BIGINT | PK | |
 | image_id | BIGINT | FK, UNIQUE | 이미지당 인식 결과 1건. 같은 이미지를 다시 인식 요청하면 새로 만들지 않고 기존 결과를 돌려준다 |
 | model_id | BIGINT | FK, NOT NULL | 사용한 모델 버전 |
-| status | VARCHAR(20) | NOT NULL | PENDING / SUCCESS / FAILED |
+| status | VARCHAR(20) | NOT NULL | PENDING / SUCCESS / FAILED. 1순위 신뢰도가 기준값 미만(음식이 아닌 사진 포함)이어도 FAILED이며, 이때 `RECOGNITION_ITEMS`는 분석용으로 남긴다 |
 | latency_ms | INT | | 추론 소요 시간 |
 | analyzed_at | TIMESTAMP | | |
 
@@ -283,6 +283,10 @@ erDiagram
 | 양만 수정 | 바뀌지 않음 |
 
 `true`인 항목과 그 사진이 재학습 후보가 된다. 양만 바뀐 경우는 음식 인식이 틀린 것이 아니므로 제외한다.
+
+### 4.3 영양정보가 없는 음식
+
+`MEAL_ITEMS.kcal_snapshot`은 NOT NULL이므로 `NUTRITION_FACTS`가 없는 음식은 식단에 저장하지 않는다(API는 `422 NUTRITION_NOT_AVAILABLE`). `FOODS`에는 영양정보 없이 음식이 먼저 들어올 수 있지만(`FOODS` ↔ `NUTRITION_FACTS`는 0..1 관계), **모델이 인식하는 클래스는 모두 영양정보가 있어야 한다.** 이는 모델 배포 전에 점검한다(전체 흐름 문서 6.9절).
 
 ## 5. 인덱스
 
@@ -462,3 +466,4 @@ ERD 그림과 컬럼 표에 없는 **DB 제약**은 다음과 같다.
 | --- | --- | --- |
 | v0.1 | 2026-10-14 | 초안 작성 |
 | v0.2 | 2026-10-14 | 검토 반영: 관계선(nullable) 수정, 입력 조합별 계산 가능 여부, `is_user_corrected` 규칙, 시간 규칙, DB 제약, DDL을 실제 SQL과 일치 |
+| v0.3 | 2026-10-14 | 인식 실패(신뢰도 미달) 기준, 영양정보가 없는 음식의 처리(4.3) 추가 |

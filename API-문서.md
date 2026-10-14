@@ -1,6 +1,6 @@
 # API 문서
 
-> 상태: 초안 (v0.2) · 대상: 음식 사진 인식 및 칼로리 표시 프로그램
+> 상태: 초안 (v0.3) · 대상: 음식 사진 인식 및 칼로리 표시 프로그램
 > 관련 문서: [전체 흐름 문서](전체-흐름-문서) · [ERD 설계 문서](ERD-설계-문서)
 
 ## 1. 공통 규칙
@@ -44,6 +44,7 @@
 | 413 | IMAGE_TOO_LARGE | 이미지 용량 초과 |
 | 415 | UNSUPPORTED_IMAGE | 지원하지 않는 이미지 형식 |
 | 422 | AMOUNT_UNIT_NOT_SUPPORTED | 이 음식은 요청한 양 단위(g 또는 인분)로 계산할 수 없음 ([ERD 설계 문서](ERD-설계-문서) 4.1절) |
+| 422 | NUTRITION_NOT_AVAILABLE | 영양정보가 없는 음식이라 칼로리를 계산하거나 기록할 수 없음 |
 | 500 | INTERNAL_ERROR | 서버 오류 |
 
 ## 2. 전체 엔드포인트
@@ -191,8 +192,10 @@
 
 `status` 값: `PENDING` · `SUCCESS` · `FAILED`
 
-- `FAILED`이면 `items`는 빈 배열이다. 오류 코드가 아니라 `status`로 알리며, 화면은 수동 검색(`GET /foods/search`)으로 안내한다.
-- 후보 음식에 영양정보가 없으면 `defaultNutrition`은 `null`이다.
+- **`FAILED`이면 `items`는 빈 배열이다.** 오류 코드가 아니라 `status`로 알리며, 화면은 "음식을 찾지 못했어요"와 수동 검색(`GET /foods/search`)을 보여 준다.
+- **음식이 아닌 사진도 `FAILED`로 처리한다.** 분류 모델은 학습한 음식 안에서만 고르기 때문에, 1순위 신뢰도가 서버 설정값 `RECOGNITION_MIN_CONFIDENCE` 미만이면 음식이 아니거나 인식하기 어려운 사진으로 본다. 이때 후보는 DB(`RECOGNITION_ITEMS`)에는 남겨 임계값 조정과 분석에 쓰고, 응답에는 내려주지 않는다.
+- `RECOGNITION_MIN_CONFIDENCE`의 값은 검증셋 평가로 정한다([전체 흐름 문서](전체-흐름-문서) 6.8절). 정하기 전 임시 값은 `0.5`이다.
+- 후보 음식에 영양정보가 없으면 `defaultNutrition`은 `null`이다. 후보 목록에는 보이지만 이 음식으로는 기록할 수 없으며(`POST /meals`에서 `422 NUTRITION_NOT_AVAILABLE`), 화면은 "영양정보가 없는 음식이에요. 다른 음식을 선택해 주세요"로 안내한다. 모델이 인식하는 모든 음식에는 영양정보가 있어야 하므로 이는 데이터 오류에 가깝다(전체 흐름 문서 6.9절의 배포 전 점검).
 - `rankNo` 순서대로 내려가며, 후보 수는 서버 설정(기본 5개)을 따른다.
 
 ## 5. 음식 · 칼로리 계산
@@ -246,6 +249,8 @@
 }
 ```
 
+영양정보가 없는 음식은 `nutrition`이 `null`이다.
+
 ### POST `/nutrition/calculate`
 
 음식과 섭취량으로 칼로리·영양소를 계산한다. 사용자가 양을 바꿀 때마다 미리보기 용도로 호출한다. 저장하지 않는다.
@@ -279,6 +284,7 @@
 - `amountG`와 `servingRatio`는 **정확히 하나만** 보낸다. 둘 다 보내거나 둘 다 없으면 `400 INVALID_REQUEST`.
 - 음식의 기준 값 때문에 요청한 단위로 계산할 수 없으면 `422 AMOUNT_UNIT_NOT_SUPPORTED`. 어떤 단위가 가능한지는 `GET /foods/{foodId}`의 `nutrition.basisG`, `servingSizeG`로 알 수 있다.
 - 응답의 `inputType`은 `amountG`를 보냈으면 `GRAM`, `servingRatio`를 보냈으면 `SERVING_RATIO`이다.
+- 영양정보가 없는 음식이면 `422 NUTRITION_NOT_AVAILABLE`.
 
 ## 6. 식단
 
@@ -326,7 +332,7 @@
 }
 ```
 
-서버는 `kcalSnapshot`을 항상 다시 계산한다(클라이언트 값은 받지 않는다). 인분 배율로 보냈고 1인분 중량을 알면 `amount_g`도 함께 채워 저장한다.
+서버는 `kcalSnapshot`을 항상 다시 계산한다(클라이언트 값은 받지 않는다). 영양정보가 없는 음식은 칼로리를 계산할 수 없으므로 저장하지 않고 `422 NUTRITION_NOT_AVAILABLE`로 거절한다(DB의 `kcal_snapshot`은 NOT NULL이다). 인분 배율로 보냈고 1인분 중량을 알면 `amount_g`도 함께 채워 저장한다.
 
 `isUserCorrected`는 서버가 정한다. 1순위 후보를 그대로 확정하면 `false`, 다른 후보나 검색한 음식을 고르면 `true`, 사진 없는 수동 기록은 `false`이다([ERD 설계 문서](ERD-설계-문서) 4.2절).
 
@@ -445,7 +451,7 @@ PUT 요청
 
 인식에 실패하면 3번 대신 `GET /foods/search`로 음식을 직접 찾고 4~5번으로 이어간다.
 
-## 9. 이 버전(v0.2)에 포함하지 않은 것
+## 9. 이 버전(v0.3)에 포함하지 않은 것
 
 | 항목 | 비고 |
 | --- | --- |
@@ -460,3 +466,4 @@ PUT 요청
 | --- | --- | --- |
 | v0.1 | 2026-10-14 | 초안 작성 |
 | v0.2 | 2026-10-14 | 검토 반영: 단위 계산 불가(422), 재요청 처리, `isUserCorrected` 규칙, 시간대, 소유권, 미포함 항목 명시 |
+| v0.3 | 2026-10-14 | 음식이 아닌 사진(신뢰도 미달) 처리 규칙, 영양정보 없는 음식 처리(`NUTRITION_NOT_AVAILABLE`) 추가 |
