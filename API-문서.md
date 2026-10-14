@@ -1,6 +1,6 @@
 # API 문서
 
-> 상태: 초안 (v0.1) · 대상: 음식 사진 인식 및 칼로리 표시 프로그램
+> 상태: 초안 (v0.2) · 대상: 음식 사진 인식 및 칼로리 표시 프로그램
 > 관련 문서: [전체 흐름 문서](전체-흐름-문서) · [ERD 설계 문서](ERD-설계-문서)
 
 ## 1. 공통 규칙
@@ -10,8 +10,9 @@
 | Base URL | `/api/v1` |
 | 형식 | 요청·응답 모두 `application/json` (이미지 업로드만 `multipart/form-data`) |
 | 인증 | `Authorization: Bearer <JWT>` (회원가입·로그인 제외) |
-| 시간 | ISO 8601, 예: `2026-10-14T12:30:00+09:00` |
+| 시간 | ISO 8601, 예: `2026-10-14T12:30:00+09:00`. 서버는 한국 표준시(KST, +09:00) 기준으로 저장하고 날짜를 집계한다 |
 | 단위 | 중량 g, 칼로리 kcal, 나트륨 mg |
+| 소유권 | 이미지·인식 결과·식단·목표는 본인 것만 조회·수정할 수 있다. 다른 사용자의 자원은 `403 FORBIDDEN` |
 
 ### 성공 응답
 
@@ -42,7 +43,7 @@
 | 404 | NOT_FOUND | 대상 없음 (`FOOD_NOT_FOUND`, `IMAGE_NOT_FOUND` 등) |
 | 413 | IMAGE_TOO_LARGE | 이미지 용량 초과 |
 | 415 | UNSUPPORTED_IMAGE | 지원하지 않는 이미지 형식 |
-| 422 | RECOGNITION_FAILED | 음식을 인식하지 못함 |
+| 422 | AMOUNT_UNIT_NOT_SUPPORTED | 이 음식은 요청한 양 단위(g 또는 인분)로 계산할 수 없음 ([ERD 설계 문서](ERD-설계-문서) 4.1절) |
 | 500 | INTERNAL_ERROR | 서버 오류 |
 
 ## 2. 전체 엔드포인트
@@ -126,6 +127,8 @@
 
 업로드한 이미지에 대해 음식 인식을 요청한다. 추론은 비동기로 처리하고, 상태는 조회 API로 확인한다.
 
+같은 `imageId`로 다시 요청하면 새로 만들지 않고 기존 `resultId`를 `200`으로 돌려준다(이미지당 인식 결과는 1건).
+
 요청
 ```json
 { "imageId": 101 }
@@ -188,6 +191,10 @@
 
 `status` 값: `PENDING` · `SUCCESS` · `FAILED`
 
+- `FAILED`이면 `items`는 빈 배열이다. 오류 코드가 아니라 `status`로 알리며, 화면은 수동 검색(`GET /foods/search`)으로 안내한다.
+- 후보 음식에 영양정보가 없으면 `defaultNutrition`은 `null`이다.
+- `rankNo` 순서대로 내려가며, 후보 수는 서버 설정(기본 5개)을 따른다.
+
 ## 5. 음식 · 칼로리 계산
 
 ### GET `/foods/search`
@@ -210,6 +217,8 @@
   }
 }
 ```
+
+`kcalPerServing`은 1인분 칼로리다. 1인분 값을 계산할 수 없는 음식은 `null`이다.
 
 ### GET `/foods/{foodId}`
 
@@ -267,6 +276,10 @@
 
 계산 규칙은 [ERD 설계 문서](ERD-설계-문서)의 "칼로리 계산 규칙"을 따른다.
 
+- `amountG`와 `servingRatio`는 **정확히 하나만** 보낸다. 둘 다 보내거나 둘 다 없으면 `400 INVALID_REQUEST`.
+- 음식의 기준 값 때문에 요청한 단위로 계산할 수 없으면 `422 AMOUNT_UNIT_NOT_SUPPORTED`. 어떤 단위가 가능한지는 `GET /foods/{foodId}`의 `nutrition.basisG`, `servingSizeG`로 알 수 있다.
+- 응답의 `inputType`은 `amountG`를 보냈으면 `GRAM`, `servingRatio`를 보냈으면 `SERVING_RATIO`이다.
+
 ## 6. 식단
 
 ### POST `/meals`
@@ -297,7 +310,7 @@
 | imageId | 사진 없이 수동 기록이면 생략 |
 | items[].sourceItemId | AI 후보에서 골랐으면 `itemId`, 수동 검색이면 생략 |
 | items[].inputType | `DEFAULT_SERVING` · `SERVING_RATIO` · `GRAM` · `AI_ESTIMATE` |
-| items[].amountG / servingRatio | 둘 중 하나 |
+| items[].amountG / servingRatio | 정확히 하나만 보낸다. 둘 다 보내거나 둘 다 없으면 `400`, 계산할 수 없는 조합이면 `422 AMOUNT_UNIT_NOT_SUPPORTED` |
 
 응답 `201`
 ```json
@@ -312,6 +325,10 @@
   }
 }
 ```
+
+서버는 `kcalSnapshot`을 항상 다시 계산한다(클라이언트 값은 받지 않는다). 인분 배율로 보냈고 1인분 중량을 알면 `amount_g`도 함께 채워 저장한다.
+
+`isUserCorrected`는 서버가 정한다. 1순위 후보를 그대로 확정하면 `false`, 다른 후보나 검색한 음식을 고르면 `true`, 사진 없는 수동 기록은 `false`이다([ERD 설계 문서](ERD-설계-문서) 4.2절).
 
 ### GET `/meals`
 
@@ -343,7 +360,7 @@
 
 ### PATCH `/meals/{mealId}/items/{mealItemId}`
 
-음식이나 양을 수정한다. 바뀐 값으로 `kcalSnapshot`을 다시 계산한다. 음식이 바뀌면 `isUserCorrected`가 `true`가 된다.
+음식이나 양을 수정한다. 바뀐 값으로 `kcalSnapshot`을 다시 계산한다. 음식이 바뀌면 `isUserCorrected`가 `true`가 되고, 양만 바꾸면 값이 바뀌지 않는다.
 
 요청 (보내는 필드만 수정)
 ```json
@@ -369,6 +386,8 @@ PUT 요청
 ```
 
 ### GET `/stats/daily`
+
+목표를 설정하지 않았으면 `goalKcal`과 `achievementRate`는 `null`이다.
 
 | 쿼리 | 필수 | 설명 |
 | --- | --- | --- |
@@ -426,8 +445,18 @@ PUT 요청
 
 인식에 실패하면 3번 대신 `GET /foods/search`로 음식을 직접 찾고 4~5번으로 이어간다.
 
-## 9. 변경 이력
+## 9. 이 버전(v0.2)에 포함하지 않은 것
+
+| 항목 | 비고 |
+| --- | --- |
+| 로그아웃, 토큰 갱신(refresh) | 로그인 시 받은 토큰이 만료되면 다시 로그인한다 |
+| 목록 페이지네이션 | `GET /meals`는 하루 단위라 우선 생략 |
+| 이미지·계정 삭제 | 사진 보관 정책이 정해지면 추가 |
+| 비밀번호 재설정, 이메일 인증 | |
+
+## 10. 변경 이력
 
 | 버전 | 날짜 | 내용 |
 | --- | --- | --- |
 | v0.1 | 2026-10-14 | 초안 작성 |
+| v0.2 | 2026-10-14 | 검토 반영: 단위 계산 불가(422), 재요청 처리, `isUserCorrected` 규칙, 시간대, 소유권, 미포함 항목 명시 |

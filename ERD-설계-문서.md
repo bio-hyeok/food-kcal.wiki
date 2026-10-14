@@ -1,6 +1,6 @@
 # ERD 설계 문서
 
-> 상태: 초안 (v0.1) · 대상: 음식 사진 인식 및 칼로리 표시 프로그램
+> 상태: 초안 (v0.2) · 대상: 음식 사진 인식 및 칼로리 표시 프로그램
 > 관련 문서: [전체 흐름 문서](전체-흐름-문서) · [API 문서](API-문서)
 
 ## 1. 설계 원칙
@@ -9,6 +9,8 @@
 - **칼로리는 "기준 중량 + 섭취량"으로 계산한다.** `NUTRITION_FACTS.basis_g`에 영양값이 어떤 중량 기준인지 저장하므로, 데이터셋이 100g당이든 1인분당이든 같은 구조로 처리된다.
 - **섭취 시점의 값을 스냅샷으로 저장한다.** 영양 DB가 나중에 바뀌어도 과거 기록은 변하지 않는다.
 - **모델 버전을 추적한다.** 어떤 모델이 어떤 결과를 냈는지 `MODEL_VERSIONS`로 남긴다.
+- **규칙은 가능한 한 DB 제약으로 건다.** 상태값, 입력 방식, 활성 모델 1건 제한 등을 `CHECK`·유니크 인덱스로 막아 둔다. 실제 SQL은 코드 저장소 `server/db/migrations/001_init_schema.sql`이며, 이 문서의 6절은 그 파일과 같은 내용이다.
+- **시간 값은 한국 표준시(KST, +09:00) 기준으로 다룬다.** 컬럼은 `TIMESTAMP`(타임존 없음)이고, API는 `+09:00` 오프셋이 붙은 ISO 8601로 주고받는다. 해외 사용자를 받게 되면 `TIMESTAMPTZ`로 바꾼다(7절 참고).
 
 ## 2. ERD
 
@@ -22,11 +24,11 @@ erDiagram
     RECOGNITION_RESULTS ||--o{ RECOGNITION_ITEMS : contains
     FOODS ||--o{ RECOGNITION_ITEMS : predicted_as
     FOODS ||--o{ FOOD_ALIASES : has
-    FOODS ||--|| NUTRITION_FACTS : has
+    FOODS ||--o| NUTRITION_FACTS : has
     FOOD_IMAGES ||--o| MEALS : attached_to
     MEALS ||--o{ MEAL_ITEMS : includes
     FOODS ||--o{ MEAL_ITEMS : refers
-    RECOGNITION_ITEMS ||--o{ MEAL_ITEMS : confirmed_as
+    RECOGNITION_ITEMS |o--o{ MEAL_ITEMS : confirmed_as
 
     USERS {
         bigint user_id PK
@@ -168,14 +170,14 @@ erDiagram
 | version | VARCHAR(30) | NOT NULL | 예: v0.1.0 |
 | dataset_source | VARCHAR(200) | | 학습에 쓴 데이터 출처(예: AI-Hub 74) |
 | metrics_json | JSON | | top-1/top-5, 칼로리 오차 등 평가 지표 |
-| is_active | BOOLEAN | NOT NULL | 현재 서비스 중인 모델 여부(동시에 1건만 true) |
+| is_active | BOOLEAN | NOT NULL | 현재 서비스 중인 모델 여부. 동시에 1건만 true가 되도록 부분 유니크 인덱스로 막는다 |
 | trained_at | TIMESTAMP | | |
 
 ### RECOGNITION_RESULTS
 | 컬럼 | 타입 | 제약 | 설명 |
 | --- | --- | --- | --- |
 | result_id | BIGINT | PK | |
-| image_id | BIGINT | FK, UNIQUE | 이미지당 인식 결과 1건 |
+| image_id | BIGINT | FK, UNIQUE | 이미지당 인식 결과 1건. 같은 이미지를 다시 인식 요청하면 새로 만들지 않고 기존 결과를 돌려준다 |
 | model_id | BIGINT | FK, NOT NULL | 사용한 모델 버전 |
 | status | VARCHAR(20) | NOT NULL | PENDING / SUCCESS / FAILED |
 | latency_ms | INT | | 추론 소요 시간 |
@@ -214,7 +216,7 @@ erDiagram
 | --- | --- | --- | --- |
 | nutrition_id | BIGINT | PK | |
 | food_id | BIGINT | FK, UNIQUE | 음식당 1건 |
-| basis_g | DECIMAL(7,1) | | 아래 영양값이 몇 g 기준인지. 100g당이면 100. 1인분 기준인데 g을 모르면 NULL(=1인분 기준) |
+| basis_g | DECIMAL(7,1) | | 아래 영양값이 몇 g 기준인지. 100g당이면 100. 1인분 기준인데 g을 모르면 NULL(=1인분 기준). 값이 있다면 0보다 커야 한다 |
 | kcal | DECIMAL(7,1) | NOT NULL | 칼로리 |
 | carb_g / protein_g / fat_g | DECIMAL(6,1) | | 탄수화물/단백질/지방(g) |
 | sugar_g | DECIMAL(6,1) | | 당류(g) |
@@ -243,17 +245,44 @@ erDiagram
 | input_type | VARCHAR(20) | NOT NULL | DEFAULT_SERVING / SERVING_RATIO / GRAM / AI_ESTIMATE |
 | kcal_snapshot | DECIMAL(7,1) | NOT NULL | 섭취 시점에 계산된 칼로리 |
 | carb_snapshot / protein_snapshot / fat_snapshot | DECIMAL(6,1) | | 섭취 시점 영양소 |
-| is_user_corrected | BOOLEAN | NOT NULL | AI 1순위 결과와 다르게 사용자가 바꿨는지 → 재학습 후보 |
+| is_user_corrected | BOOLEAN | NOT NULL | 사용자가 AI 1순위 결과와 다른 음식을 확정했는지. 규칙은 4.1절 → 재학습 후보 |
 
 ## 4. 칼로리 계산 규칙
 
 ```
-(a) 영양값이 basis_g 기준일 때:   kcal = NUTRITION_FACTS.kcal × amount_g ÷ basis_g
-(b) 인분 배율로 입력할 때:         amount_g = serving_ratio × FOODS.serving_size_g   (serving_size_g를 알 때)
-(c) basis_g가 NULL(1인분 기준)일 때: kcal = NUTRITION_FACTS.kcal × serving_ratio
+(a) 영양값이 basis_g 기준일 때:      kcal = NUTRITION_FACTS.kcal × amount_g ÷ basis_g
+(b) 인분 배율로 입력할 때:            amount_g = serving_ratio × FOODS.serving_size_g   (serving_size_g를 알 때)
+(c) basis_g가 NULL(1인분 기준)일 때:  kcal = NUTRITION_FACTS.kcal × serving_ratio
 ```
 
 계산한 값은 `MEAL_ITEMS.kcal_snapshot`에 저장한다. 어떤 입력 방식이었는지는 `input_type`에 남긴다.
+
+### 4.1 입력 조합별 계산 가능 여부
+
+음식마다 `basis_g`와 `serving_size_g`가 채워진 정도가 다르므로, 입력 방식에 따라 계산할 수 없는 경우가 생긴다.
+
+| `basis_g` | `serving_size_g` | g으로 입력 | 인분 배율로 입력 | 기본(1인분) 표시 |
+| --- | --- | --- | --- | --- |
+| 있음 | 있음 | 가능 (a) | 가능 (b → a) | 가능 |
+| 있음 | NULL | 가능 (a) | **불가** — 1인분 중량을 모른다 | `basis_g` 기준값만 표시 |
+| NULL (1인분 기준) | 있음 | **불가** — g 기준 값이 없다 | 가능 (c) | 가능 |
+| NULL (1인분 기준) | NULL | **불가** | 가능 (c) | 가능 |
+
+- 불가한 조합은 API에서 `AMOUNT_UNIT_NOT_SUPPORTED`(422)로 응답하고, 화면은 가능한 입력 방식만 보여준다.
+- 이 표는 74번 데이터의 영양정보 단위를 확인한 뒤(전체 흐름 문서 6.1) 실제 음식 데이터로 다시 점검한다.
+
+### 4.2 `is_user_corrected` 규칙
+
+| 상황 | 값 |
+| --- | --- |
+| 사진 인식 후 **1순위 후보**를 그대로 확정 | false |
+| 사진 인식 후 **2순위 이하 후보**를 선택 | true |
+| 사진 인식 후 후보에 없는 음식을 **검색해서** 선택 | true |
+| 사진 없이 처음부터 수동 기록 (비교할 AI 결과가 없음) | false |
+| 저장한 뒤 음식을 다른 음식으로 수정 | true |
+| 양만 수정 | 바뀌지 않음 |
+
+`true`인 항목과 그 사진이 재학습 후보가 된다. 양만 바뀐 경우는 음식 인식이 틀린 것이 아니므로 제외한다.
 
 ## 5. 인덱스
 
@@ -264,11 +293,17 @@ erDiagram
 | RECOGNITION_ITEMS | (result_id, rank_no) | 후보 순위 조회 |
 | FOODS | (name_ko) | 이름 검색 |
 | FOOD_ALIASES | (alias_name) | 동의어 검색 |
-| MODEL_VERSIONS | (is_active) | 현재 모델 조회 |
+| MODEL_VERSIONS | (is_active) 부분 유니크 (`WHERE is_active`) | 현재 모델 조회 + 활성 모델 1건 보장 |
 
-## 6. DDL 초안 (PostgreSQL)
+## 6. DDL (PostgreSQL)
+
+코드 저장소의 `server/db/migrations/001_init_schema.sql`과 같은 내용이다. 실제 적용은 그 파일을 쓰고, 스키마를 바꾸면 SQL과 이 문서를 함께 고친다.
 
 ```sql
+-- food-kcal 초기 스키마 (PostgreSQL)
+-- 기준 문서: Wiki "ERD 설계 문서"
+
+-- 사용자 -------------------------------------------------------------------
 CREATE TABLE users (
   user_id       BIGSERIAL PRIMARY KEY,
   email         VARCHAR(255) NOT NULL UNIQUE,
@@ -289,6 +324,7 @@ CREATE TABLE user_goals (
   updated_at TIMESTAMP NOT NULL DEFAULT now()
 );
 
+-- 이미지 -------------------------------------------------------------------
 CREATE TABLE food_images (
   image_id    BIGSERIAL PRIMARY KEY,
   user_id     BIGINT NOT NULL REFERENCES users(user_id),
@@ -298,6 +334,7 @@ CREATE TABLE food_images (
   uploaded_at TIMESTAMP NOT NULL DEFAULT now()
 );
 
+-- 모델 버전 ----------------------------------------------------------------
 CREATE TABLE model_versions (
   model_id       BIGSERIAL PRIMARY KEY,
   name           VARCHAR(100) NOT NULL,
@@ -309,6 +346,10 @@ CREATE TABLE model_versions (
   UNIQUE (name, version)
 );
 
+-- 서비스 중인 모델은 동시에 1건만 허용
+CREATE UNIQUE INDEX uq_model_versions_active ON model_versions (is_active) WHERE is_active;
+
+-- 음식·영양정보 --------------------------------------------------------------
 CREATE TABLE foods (
   food_id        BIGSERIAL PRIMARY KEY,
   name_ko        VARCHAR(100) NOT NULL,
@@ -329,23 +370,26 @@ CREATE INDEX idx_food_aliases_name ON food_aliases (alias_name);
 CREATE TABLE nutrition_facts (
   nutrition_id BIGSERIAL PRIMARY KEY,
   food_id      BIGINT NOT NULL UNIQUE REFERENCES foods(food_id),
-  basis_g      NUMERIC(7,1),
+  basis_g      NUMERIC(7,1),            -- 영양값의 기준 중량(g). NULL이면 1인분 기준
   kcal         NUMERIC(7,1) NOT NULL,
   carb_g       NUMERIC(6,1),
   protein_g    NUMERIC(6,1),
   fat_g        NUMERIC(6,1),
   sugar_g      NUMERIC(6,1),
   sodium_mg    NUMERIC(8,1),
-  fiber_g      NUMERIC(6,1)
+  fiber_g      NUMERIC(6,1),
+  CONSTRAINT chk_nutrition_basis_positive CHECK (basis_g IS NULL OR basis_g > 0)
 );
 
+-- 인식 결과 ----------------------------------------------------------------
 CREATE TABLE recognition_results (
   result_id   BIGSERIAL PRIMARY KEY,
   image_id    BIGINT NOT NULL UNIQUE REFERENCES food_images(image_id),
   model_id    BIGINT NOT NULL REFERENCES model_versions(model_id),
   status      VARCHAR(20) NOT NULL,
   latency_ms  INT,
-  analyzed_at TIMESTAMP
+  analyzed_at TIMESTAMP,
+  CONSTRAINT chk_recognition_status CHECK (status IN ('PENDING', 'SUCCESS', 'FAILED'))
 );
 
 CREATE TABLE recognition_items (
@@ -355,17 +399,20 @@ CREATE TABLE recognition_items (
   confidence         NUMERIC(5,4) NOT NULL,
   rank_no            INT NOT NULL,
   bbox_json          JSONB,
-  estimated_amount_g NUMERIC(7,1)
+  estimated_amount_g NUMERIC(7,1),
+  CONSTRAINT chk_recognition_confidence CHECK (confidence BETWEEN 0 AND 1)
 );
-CREATE INDEX idx_recog_items_result_rank ON recognition_items (result_id, rank_no);
+CREATE INDEX idx_recognition_items_result_rank ON recognition_items (result_id, rank_no);
 
+-- 식단 기록 ----------------------------------------------------------------
 CREATE TABLE meals (
   meal_id   BIGSERIAL PRIMARY KEY,
   user_id   BIGINT NOT NULL REFERENCES users(user_id),
   image_id  BIGINT REFERENCES food_images(image_id),
   meal_type VARCHAR(20) NOT NULL,
   eaten_at  TIMESTAMP NOT NULL,
-  memo      VARCHAR(300)
+  memo      VARCHAR(300),
+  CONSTRAINT chk_meals_type CHECK (meal_type IN ('BREAKFAST', 'LUNCH', 'DINNER', 'SNACK'))
 );
 CREATE INDEX idx_meals_user_eaten ON meals (user_id, eaten_at);
 
@@ -381,13 +428,37 @@ CREATE TABLE meal_items (
   carb_snapshot     NUMERIC(6,1),
   protein_snapshot  NUMERIC(6,1),
   fat_snapshot      NUMERIC(6,1),
-  is_user_corrected BOOLEAN NOT NULL DEFAULT FALSE
+  is_user_corrected BOOLEAN NOT NULL DEFAULT FALSE,
+  CONSTRAINT chk_meal_items_input_type CHECK (input_type IN ('DEFAULT_SERVING', 'SERVING_RATIO', 'GRAM', 'AI_ESTIMATE')),
+  CONSTRAINT chk_meal_items_amount CHECK (amount_g IS NOT NULL OR serving_ratio IS NOT NULL)
 );
 CREATE INDEX idx_meal_items_meal ON meal_items (meal_id);
 ```
+
+ERD 그림과 컬럼 표에 없는 **DB 제약**은 다음과 같다.
+
+| 대상 | 제약 |
+| --- | --- |
+| `model_versions` | 활성(`is_active = true`) 모델은 1건만 허용 (부분 유니크 인덱스) |
+| `recognition_results.status` | `PENDING` / `SUCCESS` / `FAILED` |
+| `recognition_items.confidence` | 0 이상 1 이하 |
+| `nutrition_facts.basis_g` | NULL이거나 0보다 큼 |
+| `meals.meal_type` | `BREAKFAST` / `LUNCH` / `DINNER` / `SNACK` |
+| `meal_items.input_type` | `DEFAULT_SERVING` / `SERVING_RATIO` / `GRAM` / `AI_ESTIMATE` |
+| `meal_items` | `amount_g`와 `serving_ratio` 중 하나는 값이 있어야 함 |
 
 ## 7. 확인이 필요한 사항
 
 - AI-Hub 74번 데이터의 영양정보가 **음식 종류별인지 사진별인지**, 그리고 **100g당인지 1인분당인지**. 다운로드한 메타데이터 파일을 열어본 뒤 `NUTRITION_FACTS.basis_g` 채우는 방식을 확정한다.
 - 데이터셋에 1인분 중량(g)이 있는지. 없으면 `FOODS.serving_size_g`를 식약처 식품영양성분 DB 등 다른 출처로 채운다.
 - 한 사진에 여러 음식을 다룰지(객체 탐지) 여부. 다루지 않는다면 `bbox_json`은 NULL로 둔다.
+- **시간 컬럼 타입.** 지금은 한국 서비스만 가정해 `TIMESTAMP` + KST로 통일했다. 해외 사용자나 서버 시간대 변경 가능성이 있으면 `TIMESTAMPTZ`로 바꾸는 편이 안전하다. 서비스 대상이 정해지면 결정한다.
+- **영양값 출처가 둘 이상일 때.** `NUTRITION_FACTS`는 음식당 1건이다. AI-Hub 값과 식약처 값을 함께 쓰려면 출처별로 나누거나 하나를 우선하는 규칙이 필요하다.
+- **사용자 사진 보관 기간.** `FOOD_IMAGES`의 원본을 얼마나 보관하고, 재학습에 쓰려면 동의를 어떻게 받을지 정해야 한다.
+
+## 8. 변경 이력
+
+| 버전 | 날짜 | 내용 |
+| --- | --- | --- |
+| v0.1 | 2026-10-14 | 초안 작성 |
+| v0.2 | 2026-10-14 | 검토 반영: 관계선(nullable) 수정, 입력 조합별 계산 가능 여부, `is_user_corrected` 규칙, 시간 규칙, DB 제약, DDL을 실제 SQL과 일치 |
